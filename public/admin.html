@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Панель курьера</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@500;700;800&family=Manrope:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/style.css">
+<meta name="robots" content="noindex, nofollow">
+</head>
+<body>
+<div class="wrap" id="app">Загрузка…</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="/stages.js"></script>
+<script>
+const app = document.getElementById('app');
+const params = new URLSearchParams(location.search);
+let code = (params.get('order') || '').toUpperCase();
+let socket = null;
+
+// Токен живёт только в sessionStorage — исчезает при закрытии вкладки,
+// на чужом/общем устройстве курьеру придётся войти заново.
+function getToken(){ return sessionStorage.getItem('admin_token') || ''; }
+function setToken(t){ sessionStorage.setItem('admin_token', t); }
+function clearToken(){ sessionStorage.removeItem('admin_token'); }
+
+async function apiFetch(url, opts={}){
+  opts.headers = Object.assign({}, opts.headers, {
+    'Content-Type':'application/json',
+    'x-admin-token': getToken()
+  });
+  const res = await fetch(url, opts);
+  if(res.status === 401){
+    clearToken();
+    renderLogin('Сессия истекла, войдите снова');
+    throw new Error('unauthorized');
+  }
+  return res;
+}
+
+function setUrl(qs){
+  try{ history.replaceState(null, '', location.pathname + (qs ? '?' + qs : '')); }catch(e){}
+}
+
+function renderLogin(errorMsg){
+  app.innerHTML = `
+    <div class="admin-badge">Панель курьера</div>
+    <h1>Вход</h1>
+    <div class="sub">Введите пароль администратора</div>
+    <div class="card">
+      <div class="field">
+        <label>Пароль</label>
+        <input type="password" id="pwInput" placeholder="••••••••">
+      </div>
+      <div class="row"><button class="btn btn-primary" id="loginBtn">Войти</button></div>
+      <div class="error">${errorMsg || ''}</div>
+    </div>
+  `;
+  const input = document.getElementById('pwInput');
+  input.addEventListener('keydown', (e)=>{ if(e.key==='Enter') doLogin(); });
+  document.getElementById('loginBtn').onclick = doLogin;
+  async function doLogin(){
+    const password = input.value;
+    if(!password) return;
+    const res = await fetch('/api/admin/login', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({password})
+    });
+    const data = await res.json();
+    if(data.ok){
+      setToken(data.token);
+      renderGate();
+    } else {
+      renderLogin(data.error || 'Неверный пароль');
+    }
+  }
+}
+
+function renderGate(){
+  app.innerHTML = `
+    <div class="admin-badge">Панель курьера</div>
+    <div class="eyebrow"><span>заказы</span></div>
+    <h1>Код заказа</h1>
+    <div class="sub">Создайте новый заказ или откройте существующий по коду.</div>
+    <div class="card">
+      <div class="field">
+        <label>Код заказа (оставьте пустым, чтобы создать новый)</label>
+        <input type="text" id="adminCode" placeholder="Например: 7XQ2K9" maxlength="6" style="text-transform:uppercase">
+      </div>
+      <div class="row">
+        <button class="btn btn-ghost" id="newOrderBtn">Создать новый</button>
+        <button class="btn btn-primary" id="openOrderBtn">Открыть</button>
+      </div>
+      <div class="error" id="gateError"></div>
+    </div>
+    <a href="#" class="footer-link" id="logoutLink">Выйти</a>
+  `;
+  const input = document.getElementById('adminCode');
+  input.addEventListener('input', ()=> input.value = input.value.toUpperCase());
+  document.getElementById('newOrderBtn').onclick = async ()=>{
+    try{
+      const res = await apiFetch('/api/orders', {method:'POST'});
+      const order = await res.json();
+      code = order.code;
+      setUrl('order=' + code);
+      openAdmin();
+    }catch(e){}
+  };
+  document.getElementById('openOrderBtn').onclick = async ()=>{
+    const v = input.value.trim().toUpperCase();
+    if(!v) return;
+    try{
+      const res = await apiFetch('/api/orders/' + v);
+      if(!res.ok){
+        document.getElementById('gateError').textContent = 'Заказ не найден';
+        return;
+      }
+      code = v;
+      setUrl('order=' + code);
+      openAdmin();
+    }catch(e){}
+  };
+  document.getElementById('logoutLink').onclick = async (e)=>{
+    e.preventDefault();
+    try{ await apiFetch('/api/admin/logout', {method:'POST'}); }catch(e){}
+    clearToken();
+    renderLogin();
+  };
+}
+
+async function openAdmin(){
+  app.innerHTML = `<div class="eyebrow"><span>загрузка…</span></div>`;
+  let res;
+  try{ res = await apiFetch('/api/orders/' + code); }catch(e){ return; }
+  if(!res.ok){ renderGate(); return; }
+  const data = await res.json();
+  drawAdmin(data);
+  connectLive(code);
+}
+
+function connectLive(c){
+  if(socket) socket.disconnect();
+  socket = io();
+  socket.emit('subscribe', c);
+  socket.on('order:update', (data) => drawAdmin(data));
+}
+
+function clientUrl(c){
+  const u = new URL(location.origin + '/');
+  u.searchParams.set('order', c);
+  return u.toString();
+}
+
+function drawAdmin(data){
+  const stageIdx = data.stage ?? 0;
+  const link = clientUrl(code);
+
+  let stagesHtml = STAGES.map((s,i)=>`
+    <button class="stage-btn ${i===stageIdx?'active':''}" data-idx="${i}">
+      <span><span class="idx">${String(i+1).padStart(2,'0')}</span>${s.title}</span>
+      ${i===stageIdx?'●':(i<stageIdx?'✓':'')}
+    </button>
+  `).join('');
+
+  let reviewHtml = '';
+  if(data.review){
+    reviewHtml = `<div class="small-note">Отзыв клиента</div>
+      <div class="client-review-view">
+        <div class="stars-static">${'★'.repeat(data.review.stars)}${'☆'.repeat(5-data.review.stars)}</div>
+        ${data.review.comment ? `<div style="margin-top:6px;font-size:14px;">${escapeHtml(data.review.comment)}</div>` : ''}
+      </div>`;
+  }
+
+  app.innerHTML = `
+    <div class="admin-badge">Панель курьера</div>
+    <div class="eyebrow"><span>заказ</span><span class="code">#${escapeHtml(code)}</span></div>
+    <h1>${STAGES[stageIdx].title}</h1>
+    <div class="sub">Нажмите на этап, чтобы обновить статус клиенту</div>
+
+    <div class="card">
+      ${stagesHtml}
+      ${stageIdx===6 ? `
+        <div class="field" style="margin-top:10px;">
+          <label>Через сколько приедет</label>
+          <input type="text" id="etaInput" placeholder="например: 15 минут" value="${data.eta ? escapeHtml(data.eta) : ''}">
+        </div>
+        <div class="row"><button class="btn btn-primary" id="saveEta">Сохранить время</button></div>
+      ` : ''}
+    </div>
+
+    <hr class="sep">
+    <div class="small-note">Ссылка для клиента</div>
+    <div class="share-box" id="shareLink">${link}</div>
+    <div class="row"><button class="btn btn-ghost" id="copyLink">Скопировать ссылку</button></div>
+
+    ${reviewHtml}
+
+    <a href="#" class="footer-link" id="backGate">← Другой заказ</a>
+  `;
+
+  document.querySelectorAll('.stage-btn').forEach(btn=>{
+    btn.onclick = async ()=>{
+      const idx = parseInt(btn.dataset.idx,10);
+      try{
+        const res = await apiFetch('/api/orders/' + code, {
+          method:'PUT', body: JSON.stringify({stage: idx})
+        });
+        drawAdmin(await res.json());
+      }catch(e){}
+    };
+  });
+  const etaBtn = document.getElementById('saveEta');
+  if(etaBtn){
+    etaBtn.onclick = async ()=>{
+      try{
+        const res = await apiFetch('/api/orders/' + code, {
+          method:'PUT', body: JSON.stringify({eta: document.getElementById('etaInput').value.trim()})
+        });
+        drawAdmin(await res.json());
+      }catch(e){}
+    };
+  }
+  document.getElementById('copyLink').onclick = ()=>{
+    const b = document.getElementById('copyLink');
+    const flashOk = ()=>{ const old=b.textContent; b.textContent='Скопировано ✓'; setTimeout(()=>b.textContent=old,1500); };
+    navigator.clipboard?.writeText(link).then(flashOk).catch(()=>{
+      const el = document.getElementById('shareLink');
+      const range = document.createRange(); range.selectNodeContents(el);
+      const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+      b.textContent = 'Выделил текст — скопируйте вручную';
+    });
+  };
+  document.getElementById('backGate').onclick = (e)=>{
+    e.preventDefault();
+    if(socket) socket.disconnect();
+    setUrl('');
+    renderGate();
+  };
+}
+
+(function init(){
+  if(!getToken()){ renderLogin(); return; }
+  if(code) openAdmin(); else renderGate();
+})();
+</script>
+</body>
+</html>

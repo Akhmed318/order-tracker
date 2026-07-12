@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Отслеживание заказа</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@500;700;800&family=Manrope:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="wrap" id="app">Загрузка…</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="/stages.js"></script>
+<script>
+const app = document.getElementById('app');
+const params = new URLSearchParams(location.search);
+let code = (params.get('order') || '').toUpperCase();
+let socket = null;
+
+function setUrl(c){
+  try{ history.replaceState(null, '', location.pathname + '?order=' + c); }catch(e){}
+}
+
+async function fetchOrder(c){
+  const res = await fetch('/api/orders/' + encodeURIComponent(c));
+  if(!res.ok) return null;
+  return res.json();
+}
+
+function connectLive(c){
+  if(socket) socket.disconnect();
+  socket = io();
+  socket.emit('subscribe', c);
+  socket.on('order:update', (data) => renderClientView(data));
+}
+
+function renderEntry(errorMsg){
+  app.innerHTML = `
+    <div class="eyebrow"><span>слежение · заказ</span></div>
+    <h1>Введите код заказа</h1>
+    <div class="sub">Код вам присылает служба, которая готовит ваш заказ.</div>
+    <div class="card">
+      <div class="field">
+        <label>Код заказа</label>
+        <input type="text" id="codeInput" placeholder="Например: 7XQ2K9" maxlength="6" style="text-transform:uppercase">
+      </div>
+      <div class="row"><button class="btn btn-primary" id="goBtn">Отследить заказ</button></div>
+      <div class="error">${errorMsg || ''}</div>
+    </div>
+  `;
+  const input = document.getElementById('codeInput');
+  input.addEventListener('input', ()=> input.value = input.value.toUpperCase());
+  input.addEventListener('keydown', (e)=>{ if(e.key === 'Enter') go(); });
+  document.getElementById('goBtn').onclick = go;
+  function go(){
+    const v = input.value.trim().toUpperCase();
+    if(!v) return;
+    openOrder(v);
+  }
+}
+
+async function openOrder(c){
+  app.innerHTML = `<div class="eyebrow"><span>загрузка…</span></div>`;
+  const data = await fetchOrder(c);
+  if(!data){
+    renderEntry('Заказ с таким кодом не найден. Проверьте код.');
+    return;
+  }
+  code = c;
+  setUrl(code);
+  renderClientView(data);
+  connectLive(code);
+}
+
+function renderClientView(data){
+  const stageIdx = data.stage ?? 0;
+  const cur = STAGES[stageIdx];
+
+  let stopsHtml = STAGES.map((s, i)=>{
+    let cls = 'upcoming';
+    if(i < stageIdx) cls = 'done';
+    else if(i === stageIdx) cls = 'current';
+    let dotInner = cls === 'done' ? svgCheck() : '';
+    let meta = '';
+    if(s.etaStage && (i <= stageIdx) && data.eta) meta = data.eta;
+    if(s.reviewStage && data.review) meta = 'Спасибо за отзыв ' + '★'.repeat(data.review.stars);
+    return `<div class="stop ${cls}">
+      <div class="dot">${dotInner}</div>
+      <div class="stop-title">${s.title}${s.etaStage && i===stageIdx && data.eta ? ' <span style="color:var(--current)">'+escapeHtml(data.eta)+'</span>' : ''}</div>
+      ${meta ? `<div class="stop-meta">${escapeHtml(meta)}</div>` : (s.hint && i===stageIdx ? `<div class="stop-meta">${s.hint}</div>` : '')}
+    </div>`;
+  }).join('');
+
+  let reviewHtml = '';
+  if(stageIdx === STAGES.length - 1){
+    if(data.review){
+      reviewHtml = `<div class="review-box"><div class="done-review">Спасибо! Ваша оценка: ${'★'.repeat(data.review.stars)}${'☆'.repeat(5-data.review.stars)}</div></div>`;
+    } else {
+      reviewHtml = `<div class="review-box">
+        <h2>Как всё прошло?</h2>
+        <div class="sub" style="margin-bottom:0;">Оцените заказ и доставку</div>
+        <div class="stars" id="starRow">${[1,2,3,4,5].map(()=>starSvg(false)).join('')}</div>
+        <textarea id="reviewComment" placeholder="Комментарий (необязательно)"></textarea>
+        <div class="row"><button class="btn btn-primary" id="submitReview" disabled>Отправить отзыв</button></div>
+      </div>`;
+    }
+  }
+
+  app.innerHTML = `
+    <div class="eyebrow"><span>слежение за заказом</span><span class="code">#${escapeHtml(code)}</span></div>
+    <h1>${cur.title}</h1>
+    <div class="sub">${cur.etaStage && data.eta ? 'Осталось примерно <b>'+escapeHtml(data.eta)+'</b>' : (cur.hint || '&nbsp;')}</div>
+    <div class="card"><div class="road">${stopsHtml}</div></div>
+    ${reviewHtml}
+    <a href="#" class="footer-link" id="changeCode">Другой заказ? Ввести код заново</a>
+  `;
+  document.getElementById('changeCode').onclick = (e)=>{
+    e.preventDefault();
+    if(socket) socket.disconnect();
+    history.replaceState(null, '', location.pathname);
+    renderEntry();
+  };
+
+  if(!data.review && stageIdx === STAGES.length - 1){
+    let chosen = 0;
+    const stars = Array.from(document.querySelectorAll('#starRow [data-star]'));
+    const submitBtn = document.getElementById('submitReview');
+    stars.forEach((el, i)=>{
+      el.addEventListener('click', ()=>{
+        chosen = i+1;
+        stars.forEach((s2,j)=>{
+          s2.classList.toggle('on', j < chosen);
+          s2.setAttribute('fill', j < chosen ? '#ffb020' : 'none');
+        });
+        submitBtn.disabled = false;
+      });
+    });
+    submitBtn.onclick = async ()=>{
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Отправка…';
+      const res = await fetch(`/api/orders/${code}/review`, {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({stars: chosen, comment: document.getElementById('reviewComment').value.trim()})
+      });
+      if(res.ok){
+        const fresh = await res.json();
+        renderClientView(fresh);
+      } else {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Отправить отзыв';
+      }
+    };
+  }
+}
+
+(async function init(){
+  if(code){
+    await openOrder(code);
+  } else {
+    renderEntry();
+  }
+})();
+</script>
+</body>
+</html>
